@@ -2,6 +2,7 @@ import {
     S3Client,
     DeleteObjectCommand,
     GetObjectCommand,
+    NoSuchKey,
     PutObjectCommand,
 } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
@@ -26,28 +27,90 @@ export function getMinioClient() {
     });
 }
 
+// Pull one chunk at a time. Cancellation can race with a pending iterator read.
+function responseStream(body: Readable, signal: AbortSignal, client: S3Client) {
+    const iterator = body[Symbol.asyncIterator]();
+    let closed = false;
+    function close() {
+        if (closed) return;
+        closed = true;
+        signal.removeEventListener("abort", abort);
+        body.removeListener("error", fail);
+        body.destroy();
+        client.destroy();
+    }
+    function fail(error: unknown) {
+        if (closed) return;
+        close();
+        controller.error(error);
+    }
+    function abort() {
+        fail(signal.reason);
+    }
+
+    let controller: ReadableStreamDefaultController<Uint8Array>;
+    return new ReadableStream<Uint8Array>({
+        start(target) {
+            controller = target;
+            body.once("error", fail);
+            signal.addEventListener("abort", abort, { once: true });
+            if (signal.aborted) abort();
+        },
+        async pull(target) {
+            try {
+                const { done, value } = await iterator.next();
+                if (closed) return;
+                if (done) {
+                    close();
+                    target.close();
+                } else {
+                    target.enqueue(value);
+                }
+            } catch (error) {
+                fail(error);
+            }
+        },
+        cancel: close,
+    });
+}
+
 export async function getObjectStream(opts: {
     bucket: string;
     key: string;
+    thumbnailKey?: string;
+    signal: AbortSignal;
 }) {
+    const { bucket, key, thumbnailKey, signal } = opts;
+    signal.throwIfAborted();
     const client = getMinioClient();
-    const command = new GetObjectCommand({ Bucket: opts.bucket, Key: opts.key });
-    const res = await client.send(command);
+    const keys = thumbnailKey ? [thumbnailKey, key] : [key];
 
-    const body: any = res.Body;
-    if (!body) return null;
-
-    const stream: ReadableStream<Uint8Array> =
-        typeof body?.getReader === "function"
-            ? (body as ReadableStream<Uint8Array>)
-            : (Readable.toWeb(body as any) as unknown as ReadableStream<Uint8Array>);
-
-    return {
-        stream,
-        contentType: res.ContentType,
-        contentLength: typeof res.ContentLength === "number" ? res.ContentLength : undefined,
-        etag: res.ETag,
-    };
+    // The SDK handles transient retries. Only a missing thumbnail warrants another key.
+    try {
+        for (const candidate of keys) {
+            signal.throwIfAborted();
+            const command = new GetObjectCommand({ Bucket: bucket, Key: candidate });
+            try {
+                const res = await client.send(command, { abortSignal: signal });
+                if (!(res.Body instanceof Readable)) throw new Error("Missing MinIO response stream");
+                return {
+                    stream: responseStream(res.Body, signal, client),
+                    isThumbnail: candidate === thumbnailKey,
+                    contentType: res.ContentType,
+                    contentLength: res.ContentLength,
+                    etag: res.ETag,
+                };
+            } catch (error) {
+                signal.throwIfAborted();
+                if (!(error instanceof NoSuchKey)) throw error;
+            }
+        }
+        client.destroy();
+        return null;
+    } catch (error) {
+        client.destroy();
+        throw error;
+    }
 }
 
 export async function putObject(opts: {

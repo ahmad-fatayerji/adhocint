@@ -16,29 +16,6 @@ function isDbUnavailable(e: unknown) {
     );
 }
 
-async function getObjectWithRetry(bucket: string, key: string, retries = 2) {
-    let lastError: unknown;
-    for (let i = 0; i <= retries; i++) {
-        try {
-            const result = await getObjectStream({ bucket, key });
-            if (result) return result;
-        } catch (e) {
-            lastError = e;
-            if (i < retries) {
-                await new Promise(r => setTimeout(r, 100 * (i + 1)));
-            }
-        }
-    }
-    throw lastError || new Error("Failed to get object");
-}
-
-async function getObjectOptional(bucket: string, key: string) {
-    try {
-        return await getObjectStream({ bucket, key });
-    } catch {
-        return null;
-    }
-}
 function parsePositiveInt(value: string | null) {
     if (!value) return null;
     const n = Number.parseInt(value, 10);
@@ -148,15 +125,12 @@ export async function GET(
         });
         if (!img) return NextResponse.json({ ok: false, error: "Image not found" }, { status: 404 });
 
-        const obj = await getObjectWithRetry(bucket, img.objectKey);
-        if (!obj) return NextResponse.json({ ok: false, error: "Object not in storage" }, { status: 404 });
-
         const url = new URL(req.url);
         const requestedWidth = parsePositiveInt(url.searchParams.get("w"));
         const requestedHeight = parsePositiveInt(url.searchParams.get("h"));
-        const isThumb = Boolean(requestedWidth || requestedHeight);
+        let thumbnailKey: string | undefined;
 
-        if (isThumb) {
+        if (requestedWidth || requestedHeight) {
             const width = clamp(requestedWidth ?? requestedHeight ?? 320, 64, 2048);
             const height = clamp(requestedHeight ?? requestedWidth ?? 320, 64, 2048);
             const isSquare = width === height;
@@ -165,31 +139,24 @@ export async function GET(
             const preset = isSquare
                 ? `sq_w${normalizedWidth}`
                 : `16x10_w${normalizedWidth}`;
-            const thumb = await getObjectOptional(
-                bucket,
-                thumbKey(img.objectKey, preset)
-            );
-            if (thumb) {
-                const res = new NextResponse(thumb.stream as ReadableStream, {
-                    status: 200,
-                    headers: {
-                        "Content-Type": "image/webp",
-                        "Cache-Control": "public, max-age=86400, stale-while-revalidate=604800",
-                    },
-                });
-                if (typeof thumb.contentLength === "number") {
-                    res.headers.set("Content-Length", String(thumb.contentLength));
-                }
-                if (thumb.etag) res.headers.set("ETag", String(thumb.etag));
-                return res;
-            }
+            thumbnailKey = thumbKey(img.objectKey, preset);
         }
 
-        const res = new NextResponse(obj.stream as ReadableStream, {
+        const obj = await getObjectStream({
+            bucket,
+            key: img.objectKey,
+            thumbnailKey,
+            signal: req.signal,
+        });
+        if (!obj) return NextResponse.json({ ok: false, error: "Object not in storage" }, { status: 404 });
+
+        const res = new NextResponse(obj.stream, {
             status: 200,
             headers: {
-                "Content-Type": img.contentType || obj.contentType || "application/octet-stream",
-                "Cache-Control": "no-store",
+                "Content-Type": obj.isThumbnail ? "image/webp" : img.contentType || obj.contentType || "application/octet-stream",
+                "Cache-Control": obj.isThumbnail
+                    ? "public, max-age=86400, stale-while-revalidate=604800"
+                    : "no-store",
             },
         });
         if (typeof obj.contentLength === "number") {
@@ -198,6 +165,7 @@ export async function GET(
         if (obj.etag) res.headers.set("ETag", String(obj.etag));
         return res;
     } catch (e: any) {
+        if (req.signal.aborted) return new NextResponse(null, { status: 499 });
         if (isDbUnavailable(e)) {
             return NextResponse.json(
                 { ok: false, error: "Database unavailable" },

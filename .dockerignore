@@ -11,3 +11,5 @@ yarn-error.log
 .env.*
 README.md
 public/projects
+
+shared/

@@ -2,29 +2,6 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getObjectStream } from "@/lib/minio";
 
-async function getObjectWithRetry(bucket: string, key: string, retries = 2) {
-    let lastError: unknown;
-    for (let i = 0; i <= retries; i++) {
-        try {
-            const result = await getObjectStream({ bucket, key });
-            if (result) return result;
-        } catch (e) {
-            lastError = e;
-            if (i < retries) {
-                await new Promise(r => setTimeout(r, 100 * (i + 1)));
-            }
-        }
-    }
-    throw lastError || new Error("Failed to get object");
-}
-
-async function getObjectOptional(bucket: string, key: string) {
-    try {
-        return await getObjectStream({ bucket, key });
-    } catch {
-        return null;
-    }
-}
 const PUBLIC_THUMB_WIDTHS = [480, 720, 960, 1280, 1600, 1920];
 const PUBLIC_RATIO = 10 / 16;
 
@@ -74,45 +51,32 @@ export async function GET(
         if (!image) return NextResponse.json({ ok: false, error: "Not found" }, { status: 404 });
         if (!image.project.published) return NextResponse.json({ ok: false, error: "Not published" }, { status: 404 });
 
-        const obj = await getObjectWithRetry(bucket, image.objectKey);
-        if (!obj) return NextResponse.json({ ok: false, error: "Object missing" }, { status: 404 });
-
         const url = new URL(req.url);
         const requestedWidth = parsePositiveInt(url.searchParams.get("w"));
         const requestedHeight = parsePositiveInt(url.searchParams.get("h"));
-        const isThumb = Boolean(requestedWidth || requestedHeight);
+        let thumbnailKey: string | undefined;
 
-        if (isThumb) {
+        if (requestedWidth || requestedHeight) {
             const width = clamp(requestedWidth ?? requestedHeight ?? 720, 120, 2048);
             const normalizedWidth = closestWidth(width, PUBLIC_THUMB_WIDTHS);
             const preset = requestedHeight
                 ? `16x10_w${normalizedWidth}`
                 : `w${normalizedWidth}`;
-            const thumb = await getObjectOptional(
-                bucket,
-                thumbKey(image.objectKey, preset)
-            );
-            if (thumb) {
-                const res = new NextResponse(thumb.stream as ReadableStream, {
-                    status: 200,
-                    headers: {
-                        "Content-Type": "image/webp",
-                        "Cache-Control": "public, max-age=86400, stale-while-revalidate=604800",
-                    },
-                });
-                if (typeof thumb.contentLength === "number") {
-                    res.headers.set("Content-Length", String(thumb.contentLength));
-                }
-                if (thumb.etag) res.headers.set("ETag", String(thumb.etag));
-                return res;
-            }
-            // Fall through to full image if thumbnail is not available yet.
+            thumbnailKey = thumbKey(image.objectKey, preset);
         }
 
-        const res = new NextResponse(obj.stream as ReadableStream, {
+        const obj = await getObjectStream({
+            bucket,
+            key: image.objectKey,
+            thumbnailKey,
+            signal: req.signal,
+        });
+        if (!obj) return NextResponse.json({ ok: false, error: "Object missing" }, { status: 404 });
+
+        const res = new NextResponse(obj.stream, {
             status: 200,
             headers: {
-                "Content-Type": image.contentType || obj.contentType || "application/octet-stream",
+                "Content-Type": obj.isThumbnail ? "image/webp" : image.contentType || obj.contentType || "application/octet-stream",
                 "Cache-Control": "public, max-age=86400, stale-while-revalidate=604800",
             },
         });
@@ -122,6 +86,7 @@ export async function GET(
         if (obj.etag) res.headers.set("ETag", String(obj.etag));
         return res;
     } catch (e) {
+        if (req.signal.aborted) return new NextResponse(null, { status: 499 });
         console.error("Image fetch error:", imageId, e);
         return NextResponse.json({ ok: false, error: "Failed to load" }, { status: 500 });
     }
